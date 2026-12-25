@@ -1,0 +1,15 @@
+/build/
+/dist/
+/.venv/
+__pycache__/
+*.py[cod]
+*.exe
+*.zip
+*.spec
+*.part
+*.log
+*.mkv
+*.mp4
+.env
+cookies*.txt
+settings.json
