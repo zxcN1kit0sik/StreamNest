@@ -80,6 +80,7 @@ QCheckBox::indicator:checked { background: #9256fc; border: 3px solid #463361; w
 """
 
 PATHS = {
+    "chat": "M6 3h12q3 0 3 3v9q0 3-3 3h-7l-6 4v-4q-2 0-2-3V6q0-3 3-3zM8 9h8M8 13h5",
     "download": "M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4",
     "history": "M3 11a9 9 0 1 1 2.3 7M3 5v6h6m3-4v5l3.5 2.2",
     "log": "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M6 9l3 3-3 3m6 0h5",

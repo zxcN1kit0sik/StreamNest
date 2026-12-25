@@ -57,6 +57,16 @@ class Settings(QDialog):
         self.remember.setChecked(window.auto_save)
         layout.addWidget(self.remember)
         layout.addWidget(line())
+        chat = column(gap=5)
+        self.record_chat = QCheckBox("Записывать чат эфира")
+        self.record_chat.setChecked(window.record_chat)
+        chat.addWidget(self.record_chat)
+        hint = label("Новые сообщения попадут в файл .chat.txt рядом с видео.", 13, DIM)
+        hint.setWordWrap(True)
+        hint.setContentsMargins(27, 0, 0, 0)
+        chat.addWidget(hint)
+        layout.addLayout(chat)
+        layout.addWidget(line())
         self.use_cookies = QCheckBox("Использовать cookies.txt для входа на Twitch")
         self.use_cookies.setChecked(window.use_cookies)
         layout.addWidget(self.use_cookies)
@@ -143,7 +153,7 @@ class Bookmark(QDialog):
 class Window(QMainWindow):
     def __init__(self, settings_path=SETTINGS_FILE):
         super().__init__()
-        self.setWindowTitle("StreamNest  ·  Загрузки Twitch")
+        self.setWindowTitle("StreamNest 1.1.0  ·  Загрузки Twitch")
         self.setWindowIcon(QIcon(brand()))
         self.setAcceptDrops(True)
         self.setMinimumSize(980, 610)
@@ -153,6 +163,7 @@ class Window(QMainWindow):
         data = load_settings(settings_path)
         self.directory = Path(data.get("download_dir") or DEFAULT_DIR).expanduser()
         self.auto_save = data.get("remember_channels", True)
+        self.record_chat = data.get("record_chat") is True
         self.use_cookies = data.get("use_cookies", False)
         self.cookies_file = data.get("cookies_file") or ""
         self.channels = {}
@@ -278,7 +289,8 @@ class Window(QMainWindow):
         second.addWidget(self.quality)
         mode = data.get("live_mode")
         self.mode = Choice(MODES, MODES[1] if mode == "С начала live" else mode, "clock", 205)
-        self.mode.setToolTip("Для прямых эфиров. Запись с начала зависит от доступности архива.")
+        self.mode.setToolTip("Архив сохраняет игру во время рекламных пауз Twitch, если канал его ведёт.\n"
+                             "«Прямой поток» записывает то, что отдаёт Twitch, включая возможные вставки.")
         second.addWidget(self.mode)
         second.addStretch()
         self.queue_button = button("В очередь", "queue", self.enqueue, "", 42, "Добавить в очередь (Ctrl+Enter)")
@@ -316,6 +328,7 @@ class Window(QMainWindow):
         layout.addSpacing(12)
         self.quality.changed.connect(self.save)
         self.mode.changed.connect(self.save)
+        self.mode.changed.connect(self.link_changed)
         self.link_changed()
         return page
 
@@ -411,6 +424,7 @@ class Window(QMainWindow):
         data = dict(
             download_dir=str(self.directory), quality=self.quality.value, live_mode=self.mode.value,
             remember_channels=self.auto_save, cookies_file=self.cookies_file, use_cookies=self.use_cookies,
+            record_chat=self.record_chat,
             channels=[dict(name=name, url=url) for url, name in self.channels.items()],
             history=self.history,
         )
@@ -428,8 +442,10 @@ class Window(QMainWindow):
             self.directory = Path(dialog.folder.text())
             self.cookies_file = dialog.cookies.text().strip()
             self.auto_save = dialog.remember.isChecked()
+            self.record_chat = dialog.record_chat.isChecked()
             self.use_cookies = dialog.use_cookies.isChecked()
             self.update_disk()
+            self.update_queue()
             self.save()
         dialog.deleteLater()
 
@@ -460,7 +476,9 @@ class Window(QMainWindow):
 
     def open_local(self, path):
         path = Path(path)
-        if (not path.exists() or not (path.is_dir() or path.suffix.lower() in {".mkv", ".mp4", ".webm", ".ts", ".mov"})
+        allowed = (path.is_dir() or path.suffix.lower() in {".mkv", ".mp4", ".webm", ".ts", ".mov"}
+                   or path.name.lower().endswith(".chat.txt"))
+        if (not path.exists() or not allowed
                 or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.absolute())))):
             QMessageBox.warning(self, "Открытие", "Не удалось открыть файл или папку.\n" + str(path))
 
@@ -495,6 +513,8 @@ class Window(QMainWindow):
         refresh(self.field)
         live = bool(target and target.live)
         self.mode.setEnabled(target is None or live)
+        if live and self.mode.value == MODES[2]:
+            self.notice("Прямой поток может содержать рекламу Twitch. Для записи без вставок выберите архив.")
         self.clear_link.setVisible(bool(self.link.text()))
         saved = bool(target and target.url in self.channels)
         self.favorite.setIcon(icon("star", "#ffcf77" if saved else DIM, solid=saved))
@@ -624,6 +644,9 @@ class Window(QMainWindow):
             body.addWidget(Elided(item["time"] + "   ·   " + Path(item["path"]).name, 13, DIM))
             layout.addLayout(body, 1)
             layout.addWidget(tool("play", "Открыть файл", lambda _, f=item["path"]: self.open_local(f)))
+            chat_path = item.get("chat_path")
+            if isinstance(chat_path, str) and chat_path.endswith(".chat.txt"):
+                layout.addWidget(tool("chat", "Открыть чат", lambda _, f=chat_path: self.open_local(f), color=ACCENT))
             layout.addWidget(tool("folder", "Открыть папку", lambda _, f=item["path"]: self.open_local(Path(f).parent)))
             layout.addWidget(tool("link", "Вставить ссылку", lambda _, u=item["url"]: self.use_channel(u)))
             self.history_list.items.addWidget(card)
@@ -657,7 +680,8 @@ class Window(QMainWindow):
                     self.queue_area.ensureWidgetVisible(self.cards[task])
                 return
         task = Task(target, self.quality.value, target.live and self.mode.value == MODES[1],
-                    self.directory, self.cookies_file if self.use_cookies else "")
+                    self.directory, self.cookies_file if self.use_cookies else "",
+                    direct=target.live and self.mode.value == MODES[2])
         self.tasks.append(task)
         card = TaskCard(self, task)
         self.queue_area.items.addWidget(card)
@@ -713,6 +737,8 @@ class Window(QMainWindow):
             task.cookies = self.cookies_file if self.use_cookies else ""
             task.quality = self.quality.value
             task.from_start = task.target.live and self.mode.value == MODES[1]
+            task.direct = task.target.live and self.mode.value == MODES[2]
+        task.record_chat = task.target.live and self.record_chat
         self.running = Transfer(task, self)
         self.running.updated.connect(self.cards[task].update_task)
         self.running.done.connect(self.transfer_done)
@@ -733,6 +759,7 @@ class Window(QMainWindow):
         transfer.deleteLater()
         if task.status == "Готово":
             self.history.insert(0, dict(title=task.title or task.target.name, path=task.path,
+                                        chat_path=task.chat_path,
                                         time=datetime.now().strftime("%d.%m.%Y  %H:%M"), url=task.target.url))
             self.history = self.history[:100]
             self.save()
@@ -794,9 +821,10 @@ class TaskCard(QWidget):
         self.stop = button("Стоп", "stop", self.stop_task, "danger", 34, color="#ff96ac")
         self.start = tool("play", "Начать загрузку", lambda: window.start(task), 34, ACCENT)
         self.retry = tool("history", "Повторить с текущими настройками", lambda: window.start(task), 34, ACCENT)
+        self.chat = tool("chat", "Открыть чат", lambda: window.open_local(task.chat_path), 34, ACCENT)
         self.folder = tool("folder", "Открыть папку файла", lambda: window.open_local(Path(task.path).parent), 34)
         self.remove = tool("close", "Убрать из очереди", lambda: window.remove(task), 34)
-        for b in (self.start, self.retry, self.stop, self.folder, self.remove):
+        for b in (self.start, self.retry, self.stop, self.chat, self.folder, self.remove):
             layout.addWidget(b)
         self.update_task()
 
@@ -812,9 +840,13 @@ class TaskCard(QWidget):
         quality = t.quality if t.quality != QUALITY[0] else "Лучшее"
         info = f"{t.target.kind}   ·   {quality}"
         if t.target.live and t.status == "В очереди":
-            info += "   ·   " + MODES[int(t.from_start)]
+            info += "   ·   " + t.mode
+            if self.window.record_chat:
+                info += "   ·   С чатом"
         if t.detail:
             info += "   ·   " + t.detail
+        if t.chat_detail:
+            info += "   ·   " + t.chat_detail
         self.detail.show_text(t.detail if t.status == "Ошибка" else info)
         self.progress.setVisible(active and t.percent >= 0)
         self.progress.setValue(max(0, t.percent))
@@ -823,7 +855,8 @@ class TaskCard(QWidget):
         self.status.setStyleSheet(f"font-size:13px; font-weight:600; color:{color};")
         self.start.setVisible(not job and t.status == "В очереди")
         self.retry.setVisible(not job and t.status in {"Остановлено", "Ошибка"})
-        self.stop.setVisible(active and t.status != "Остановка")
+        self.stop.setVisible(active and not job.stopping)
+        self.chat.setVisible(bool(t.chat_path) and not active)
         self.folder.setVisible(t.status == "Готово")
         self.remove.setVisible(not active)
 
@@ -846,6 +879,20 @@ def self_test(app):
     """Offline startup check. Leave the user's settings untouched."""
     from tempfile import TemporaryDirectory
     from PySide6.QtCore import QProcess
+    from PySide6.QtNetwork import QSslSocket
+    from chat_recorder import ChatRecorder
+    from live_archive import archive_position
+    from stream_core import download_args
+
+    if not QSslSocket.supportsSsl():
+        return 6
+    channel = Task(parse_target("example"), QUALITY[0], False, DEFAULT_DIR)
+    if "--live-from-start" not in download_args(channel):
+        return 7
+    example = ("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n"
+               "#EXTINF:10,\none.ts\n#EXTINF:10,\ntwo.ts\n")
+    if archive_position(example, 14) != (1, 10):
+        return 8
 
     with TemporaryDirectory() as scratch:
         window = Window(Path(scratch) / "settings.json")
@@ -854,6 +901,15 @@ def self_test(app):
         app.processEvents()
         if window.grab().isNull() or window.pages.widget(0).cover.isNull():
             return 1
+        settings = Settings(window)
+        if settings.record_chat.isChecked():
+            return 9
+        chat = ChatRecorder("example")
+        chat.handle("@id=test;tmi-sent-ts=64000 :user!test PRIVMSG #example :Привет")
+        chat.attach(str(Path(scratch) / "example.mkv"), 2)
+        chat.close()
+        if chat.count != 1 or chat.destination.read_text(encoding="utf-8") != "[00:01:02] user: Привет\n":
+            return 10
         window.link.setText("https://www.twitch.tv/videos/123")
         if window.mode.isEnabled():
             return 2

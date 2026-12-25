@@ -7,17 +7,23 @@ import os
 import re
 import shutil
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, QTimer, QUrl, Signal
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+
+from chat_recorder import ChatRecorder
+from live_archive import archive_position
 
 SETTINGS_FILE = Path(os.environ.get("APPDATA", Path.home())) / "TwitchStreamDownloader" / "settings.json"
 DEFAULT_DIR = Path.home() / "Videos" / "Twitch"
 QUALITY = ("Лучшее качество", "1080p", "720p", "480p", "360p", "160p")
-MODES = ("С текущего момента", "С начала эфира")
+MODES = ("Сейчас через архив", "С начала эфира", "Прямой поток")
+NO_ARCHIVE = "Архив эфира недоступен. В режиме «Прямой поток» возможна реклама."
 RESERVED = set("videos directory downloads settings subscriptions wallet jobs login signup search "
                "messages friends inventory store drops turbo creatorcamp p dashboard clip clips "
                "collections schedule moderator following prime team teams products popout".split())
@@ -102,6 +108,14 @@ class Task:
     detail: str = ""
     path: str = ""
     percent: int = -1
+    direct: bool = False
+    record_chat: bool = False
+    chat_path: str = ""
+    chat_detail: str = ""
+
+    @property
+    def mode(self):
+        return MODES[2] if self.direct else MODES[int(self.from_start)]
 
 
 def ffmpeg_path() -> str | None:
@@ -126,7 +140,7 @@ def ytdlp_command() -> list[str]:
 
 
 def download_args(task: Task) -> list[str]:
-    fmt = "best" if task.quality == QUALITY[0] else f"best[height<={int(task.quality[:-1])}]"
+    fmt = "b" if task.quality == QUALITY[0] else f"best[height<={int(task.quality[:-1])}]"
     args = ["--ignore-config", "--no-playlist", "--encoding", "utf-8", "--no-colors",
             "--socket-timeout", "20", "-f", fmt]
     if getattr(sys, "frozen", False) and (ffmpeg := ffmpeg_path()):
@@ -135,7 +149,9 @@ def download_args(task: Task) -> list[str]:
         args.extend(["--cookies", task.cookies])
     if task.target.live:
         args += ["--dump-single-json"]
-        if task.from_start:
+        # Ask yt-dlp for the VOD associated with this *current* broadcast.
+        # The start position is set separately when opening that playlist.
+        if not task.direct:
             args.append("--live-from-start")
     else:
         args += [
@@ -154,7 +170,7 @@ def error_text(raw: str) -> str:
     if "not currently live" in msg or "offline" in msg or "is not live" in msg:
         return "Канал сейчас не в эфире. Для прошедшего стрима вставьте ссылку на видео."
     if "live-from-start" in msg:
-        return "Начало эфира недоступно. Выберите «С текущего момента»."
+        return NO_ARCHIVE
     if "format is not available" in msg:
         return "Это качество недоступно. Выберите «Лучшее качество»."
     if "403" in msg or "login" in msg or "subscriber" in msg or "logged in" in msg:
@@ -184,6 +200,13 @@ class Transfer(QObject):
         self.proc.errorOccurred.connect(self.process_error)
         self.timeout = QTimer(self, singleShot=True)
         self.timeout.timeout.connect(self.proc.kill)
+        self.tail_timer = QTimer(self, singleShot=True)
+        self.tail_timer.timeout.connect(self.tail_expired)
+        self.playlist_reply = None
+        self.chat = None
+        self.archive_epoch = None
+        self.finish_at = None
+        self.partial = False
         self.recording = False
         self.stopping = False
         self.ended = False
@@ -193,6 +216,8 @@ class Transfer(QObject):
 
     def start(self):
         task = self.task
+        self.clicked_at = time.time()
+        task.chat_path = task.chat_detail = ""
         command = ytdlp_command()
         if not command:
             return self.end("Ошибка", "Установите yt-dlp по инструкции в README.")
@@ -204,20 +229,63 @@ class Transfer(QObject):
             task.directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             return self.end("Ошибка", str(exc))
-        task.status = "Подключение"
+        task.status = "Ищу архив" if task.target.live and not task.direct else "Подключение"
         task.percent, task.detail, task.path = -1, "", ""
+        if task.target.live and task.record_chat:
+            self.chat = ChatRecorder(task.target.name, self)
+            self.chat.changed.connect(self.update_chat)
+            self.chat.warning.connect(self.logged)
+            task.chat_detail = self.chat.state
+            self.chat.start()
         self.updated.emit()
         self.logged.emit("Подключение  ·  " + task.target.url)
         self.proc.start(command[0], command[1:] + download_args(task))
+
+    def update_chat(self):
+        chat = self.chat
+        self.task.chat_detail = chat.state or f"Чат · {chat.count} сообщ."
+        if chat.count:
+            self.task.chat_path = str(chat.destination)
+        self.updated.emit()
 
     def start_recording(self, info):
         url = info.get("url", "")
         if not isinstance(url, str) or not url.startswith(("https://", "http://")):
             return self.end("Ошибка", "Twitch не предоставил поток.")
         task = self.task
+        if not task.direct:
+            if not (info.get("is_from_start") and info.get("is_live")
+                    and info.get("extractor_key") == "TwitchVod"):
+                return self.end("Ошибка", NO_ARCHIVE)
+            if not task.from_start:
+                self.network = QNetworkAccessManager(self)
+                request = QNetworkRequest(QUrl.fromEncoded(url.encode()))
+                request.setTransferTimeout(12000)
+                agent = (info.get("http_headers") or {}).get("User-Agent")
+                if agent:
+                    request.setRawHeader(b"User-Agent", agent.encode())
+                reply = self.playlist_reply = self.network.get(request)
+                reply.finished.connect(lambda: self.playlist_loaded(reply, info))
+                return
+        self.launch_ffmpeg(info, None if task.direct else 0)
+
+    def playlist_loaded(self, reply, info):
+        self.playlist_reply = None
+        reply.deleteLater()
+        if self.ended or self.stopping:
+            return
+        if reply.error() != QNetworkReply.NetworkError.NoError:
+            return self.end("Ошибка", "Не удалось открыть архив. Проверьте сеть или доступ к видео.")
+        try:
+            index, self.archive_epoch = archive_position(
+                bytes(reply.readAll()).decode("utf-8-sig"), self.clicked_at)
+        except ValueError as error:
+            return self.end("Ошибка", str(error) if type(error) is ValueError else NO_ARCHIVE)
+        self.launch_ffmpeg(info, index)
+
+    def launch_ffmpeg(self, info, archive_index):
+        task = self.task
         channel = task.target.url.rsplit("/", 1)[1]
-        if task.from_start and not info.get("is_from_start"):
-            return self.end("Ошибка", "Начало недоступно. Выберите «С текущего момента».")
         folder = task.directory / ("@" + channel)
         try:
             folder.mkdir(exist_ok=True)
@@ -225,18 +293,30 @@ class Transfer(QObject):
             return self.end("Ошибка", str(exc))
         task.path = str(folder / f"{channel} {datetime.now():%Y-%m-%d %H-%M-%S-%f}.mkv")
         task.title = info.get("title") or task.target.name
+        if self.chat:
+            origin = self.archive_epoch
+            if task.from_start and not task.direct:
+                origin = info.get("timestamp")
+            if not isinstance(origin, (float, int)) or not 0 < origin <= self.clicked_at + 90:
+                origin = self.clicked_at
+            self.chat.attach(task.path, origin)
         args = ["-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
                 "-rw_timeout", "20000000", "-n"]
-        if task.from_start:
-            args.extend(["-live_start_index", "0"])
+        if archive_index is not None:
+            args.extend(["-live_start_index", str(archive_index), "-seg_max_retry", "3",
+                         "-analyzeduration", "1000000", "-probesize", "3000000"])
         agent = (info.get("http_headers") or {}).get("User-Agent")
         if agent:
             args.extend(["-user_agent", agent])
-        args.extend(["-i", url, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", task.path])
+        args.extend(["-dts_delta_threshold", "2", "-i", info["url"], "-map", "0:v:0",
+                     "-map", "0:a:0?", "-c", "copy",
+                     "-bsf:v", "setts=pts='if(gt(abs(PTS-DTS)*TB,2),DTS,PTS)'",
+                     "-flush_packets", "1", task.path])
         self.recording = True
         self.errors = b""
         self.buffer.clear()
-        task.status = "Запись"
+        task.status = "Запись" if task.direct else "Запись из архива"
+        self.logged.emit(f"Источник  ·  {task.mode}  ·  {info.get('resolution') or task.quality}")
         self.updated.emit()
         self.proc.start(ffmpeg_path() or "ffmpeg", args)
 
@@ -257,7 +337,10 @@ class Transfer(QObject):
             if self.recording:
                 key, _, value = line.partition("=")
                 if key == "out_time_us":
-                    self.seconds = max(0, int(value) // 1_000_000)
+                    elapsed = max(0, int(value)) / 1_000_000
+                    self.seconds = int(elapsed)
+                    if self.finish_at is not None and elapsed >= self.finish_at:
+                        self.finish_recording()
                 elif key == "total_size":
                     self.size = int(value)
                 elif key == "progress":
@@ -294,13 +377,40 @@ class Transfer(QObject):
         if self.stopping or self.ended:
             return
         self.stopping = True
+        if self.chat:
+            self.chat.close()
         self.task.status = "Остановка"
         self.updated.emit()
-        if self.recording:
-            self.proc.write(b"q\n")
-            self.timeout.start(10000)
+        if self.playlist_reply is not None:
+            self.playlist_reply.abort()
+            self.end("Остановлено", "")
+        elif self.recording:
+            # The newest few seconds may not yet be available in the archive.
+            # Finalize asynchronously once the segment covering Stop is written.
+            if self.archive_epoch is not None:
+                target = time.time() - self.archive_epoch
+                if self.seconds < target <= self.seconds + 45:
+                    self.finish_at = target
+                    self.task.status = "Дописываю конец"
+                    self.updated.emit()
+                    self.tail_timer.start(32000)
+                    return
+            self.finish_recording()
         else:
             self.proc.kill()
+
+    def tail_expired(self):
+        self.partial = True
+        self.finish_recording()
+
+    def finish_recording(self):
+        self.tail_timer.stop()
+        self.finish_at = None
+        if self.proc.state() == QProcess.ProcessState.Running:
+            self.task.status = "Сохраняю файл"
+            self.updated.emit()
+            self.proc.write(b"q\n")
+            self.timeout.start(15000)
 
     def process_error(self, code):
         if code == QProcess.ProcessError.FailedToStart:
@@ -308,6 +418,7 @@ class Transfer(QObject):
 
     def finished(self, code, _status):
         self.timeout.stop()
+        self.tail_timer.stop()
         self.read_stdout()
         self.read_stderr()
         if self.ended:
@@ -338,12 +449,16 @@ class Transfer(QObject):
         if not size:
             return self.end("Ошибка", "Не найден сохранённый файл.")
         task.percent = 100
-        self.end("Готово", human_size(size))
+        note = "  ·  Последний фрагмент не подтверждён" if self.partial or self.finish_at is not None else ""
+        self.end("Готово", human_size(size) + note)
 
     def end(self, status, detail):
         if self.ended:
             return
         self.ended = True
+        if self.chat:
+            self.chat.close()
+            self.logged.emit(self.task.chat_detail)
         self.task.status, self.task.detail = status, detail
         self.logged.emit(f"{status}  ·  {self.task.target.name}  ·  {detail}")
         self.done.emit()
